@@ -91,9 +91,13 @@ constexpr UINT_PTR kRevealTimerId = 7;
 constexpr UINT_PTR kGroupWatchTimerId = 8;
 constexpr UINT_PTR kGroupAnimTimerId = 9;          // 文件夹面板入场/退场动画
 constexpr UINT_PTR kPopupAnimTimerId = 10;         // 九宫格面板入场/退场动画
+constexpr UINT_PTR kGroupFadeTimerId = 11;         // 文件夹面板：首批图标超时显示 + 图标淡入
 constexpr UINT kAnimIntervalMs = 15;
 constexpr UINT kTrayMsg = WM_APP + 10;
 constexpr UINT kFullscreenCheckMsg = WM_APP + 11;
+constexpr UINT kGroupIconMsg = WM_APP + 12;        // 工作线程回传文件夹图标（wParam=gen<<16|idx, lParam=HBITMAP）
+constexpr DWORD kGroupIconTimeoutMs = 120;         // 首批图标最多等这么久，超时先显示（中性骨架 + 名字）
+constexpr float kGroupIconFadeMs = 120.0f;         // 单个图标从骨架淡入的时长
 constexpr UINT kFullscreenPollMs = 1000;
 constexpr UINT kSmartPollMs = 700;
 constexpr UINT kSmartRevealPollMs = 150;
@@ -337,6 +341,12 @@ struct GroupState {
     std::vector<std::wstring> paths;
     std::vector<bool> isDir;
     std::vector<ComPtr<ID2D1Bitmap1>> icons;
+    std::vector<unsigned char> iconState;   // 0 未请求 / 1 加载中 / 2 已就绪 / 3 失败
+    std::vector<float> iconFade;            // 0..1 图标淡入进度（1 = 完全显示）
+    unsigned iconGen = 0;                   // 每次重新枚举自增，用来丢弃过期的回包
+    bool pendingShow = false;               // 还在等首批图标 / 超时，窗口尚未显示
+    DWORD showDeadline = 0;                 // pendingShow 的超时时刻
+    bool fadeTimerOn = false;               // kGroupFadeTimerId 是否在跑
     std::vector<std::wstring> parents;  // 导航栈
     int hover = -1;
     int scrollRow = 0;
@@ -2189,10 +2199,154 @@ std::wstring StripTrailingSlash(std::wstring path) {
     return path;
 }
 
+// ------------------------------------------------- 文件夹面板：图标异步加载 ---
+// 以前是在 UI 线程里把整个目录的图标一次性同步抠完，才 ShowWindow —— 每个 .lnk / .exe 走
+// Shell 取图要 10~100ms，几十个就是一两秒，目录大了面板一直不出现。
+// 现在：
+//   · 枚举目录（很快）后立刻出面板，文件名直接画；没到位的图标先画"中性骨架"（很淡的圆角块）；
+//   · 只给"当前可见"的几格（最多 4×4=16）各开一个工作线程并行取图，滚轮翻页时再按需补；
+//   · 取回的 HBITMAP 用 PostMessage 交回 UI 线程转 WIC / D2D，并逐个淡入；
+//   · 120ms 软超时：首批若在超时前全部就绪，面板直接带真图标出现，骨架根本不会露脸。
+struct GroupIconJob {
+    std::wstring path;
+    unsigned gen;
+    int index;
+    UINT px;
+    HWND notify;
+};
+
+DWORD WINAPI GroupIconWorker(LPVOID param) {
+    GroupIconJob* job = static_cast<GroupIconJob*>(param);
+    HBITMAP hbm = nullptr;
+    // Shell 取图要求调用线程初始化 COM；工作线程自己开一间单线程公寓
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        ComPtr<IShellItemImageFactory2> factory;
+        if (SUCCEEDED(SHCreateItemFromParsingName(job->path.c_str(), nullptr,
+                                                  __uuidof(IShellItemImageFactory2),
+                                                  reinterpret_cast<void**>(factory.GetAddressOf()))) && factory) {
+            const SIZE want{ static_cast<LONG>(job->px), static_cast<LONG>(job->px) };
+            factory->GetImage(want, 0x4 | 0x1, &hbm);
+        }
+    }   // factory 必须在 CoUninitialize 之前释放
+    if (SUCCEEDED(co)) CoUninitialize();
+
+    const WPARAM packed = (static_cast<WPARAM>(job->gen & 0xFFFFu) << 16) |
+                          static_cast<WPARAM>(job->index & 0xFFFF);
+    if (!PostMessageW(job->notify, kGroupIconMsg, packed, reinterpret_cast<LPARAM>(hbm))) {
+        if (hbm) DeleteObject(hbm);
+    }
+    delete job;
+    return 0;
+}
+
+UINT GroupIconPx() { return static_cast<UINT>(std::lround(64.0f * g.dpiScale)); }
+
+int GroupVisibleFirst() { return gGroup.scrollRow * kGroupCols; }
+int GroupVisibleEnd() {
+    const int count = static_cast<int>(gGroup.paths.size());
+    return std::min(count, GroupVisibleFirst() + GroupRowsVisible() * kGroupCols);
+}
+
+// UI 线程：HBITMAP →（归一化）→ D2D 位图
+ComPtr<ID2D1Bitmap1> GroupIconFromHBitmap(HBITMAP hbm, UINT px) {
+    if (!hbm || !g.wic) return nullptr;
+    ComPtr<IWICBitmap> wicBitmap;
+    const HRESULT hr = g.wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
+    DeleteObject(hbm);
+    if (FAILED(hr) || !wicBitmap) return nullptr;
+    if (ComPtr<IWICBitmap> normalized = NormalizeIconWic(wicBitmap.Get(), px)) {
+        return WicToD2DBitmap(normalized.Get());
+    }
+    return WicToD2DBitmap(wicBitmap.Get());
+}
+
+void RequestGroupIcon(int index) {
+    if (index < 0 || index >= static_cast<int>(gGroup.paths.size())) return;
+    if (index < static_cast<int>(gGroup.isDir.size()) && gGroup.isDir[static_cast<size_t>(index)]) return; // 目录画文件夹图形
+    if (index >= static_cast<int>(gGroup.iconState.size())) return;
+    if (gGroup.iconState[static_cast<size_t>(index)] != 0) return;      // 已经请求过
+    gGroup.iconState[static_cast<size_t>(index)] = 1;
+
+    auto* job = new GroupIconJob{ gGroup.paths[static_cast<size_t>(index)], gGroup.iconGen, index,
+                                  GroupIconPx(), g.hwnd };
+    HANDLE th = CreateThread(nullptr, 0, GroupIconWorker, job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        delete job;
+        gGroup.iconState[static_cast<size_t>(index)] = 3;
+    }
+}
+
+// 只请求当前可见的那几格
+void RequestVisibleGroupIcons() {
+    for (int i = GroupVisibleFirst(); i < GroupVisibleEnd(); ++i) RequestGroupIcon(i);
+}
+
+bool AllVisibleGroupIconsReady() {
+    for (int i = GroupVisibleFirst(); i < GroupVisibleEnd(); ++i) {
+        if (i < static_cast<int>(gGroup.isDir.size()) && gGroup.isDir[static_cast<size_t>(i)]) continue;
+        const unsigned char st = (i < static_cast<int>(gGroup.iconState.size()))
+                                     ? gGroup.iconState[static_cast<size_t>(i)] : 3;
+        if (st != 2 && st != 3) return false;
+    }
+    return true;
+}
+
+void StopGroupFadeTimer() {
+    if (!gGroup.fadeTimerOn) return;
+    gGroup.fadeTimerOn = false;
+    KillTimer(g.hwnd, kGroupFadeTimerId);
+}
+
+void EnsureGroupFadeTimer() {
+    if (gGroup.fadeTimerOn) return;
+    gGroup.fadeTimerOn = true;
+    SetTimer(g.hwnd, kGroupFadeTimerId, kAnimIntervalMs, nullptr);
+}
+
+// 由 kGroupFadeTimerId 每 15ms 驱动：
+//   ① 首批图标就绪 / 超时 → 把尚未显示的窗口显示出来（带入场动画）；
+//   ② 已就绪但还没淡入完的图标推进进度；
+//   ③ 没事可做了就停表。
+void StepGroupFades() {
+    const DWORD now = GetTickCount();
+
+    if (gGroup.pendingShow) {
+        if (!gGroup.shown) {
+            gGroup.pendingShow = false;
+        } else if (now >= gGroup.showDeadline || AllVisibleGroupIconsReady()) {
+            gGroup.pendingShow = false;
+            StartGroupAnim(false);                 // 透明度 0 起步 + 140ms 淡入
+            ShowWindow(gGroup.hwnd, SW_SHOWNOACTIVATE);
+            RenderGroup();
+        }
+    }
+
+    bool anyFade = false;
+    if (gGroup.shown && !gGroup.pendingShow) {       // 窗口还没真正显示时先别推进淡入
+        const float step = static_cast<float>(kAnimIntervalMs) / kGroupIconFadeMs;
+        for (size_t i = 0; i < gGroup.iconFade.size(); ++i) {
+            if (gGroup.iconFade[i] < 1.0f) {
+                gGroup.iconFade[i] = std::min(1.0f, gGroup.iconFade[i] + step);
+                anyFade = true;
+            }
+        }
+        if (anyFade) RenderGroup();
+    }
+
+    if (!gGroup.pendingShow && !anyFade) StopGroupFadeTimer();
+}
+
 void LoadGroupEntries() {
     gGroup.paths.clear();
     gGroup.isDir.clear();
     gGroup.icons.clear();
+    gGroup.iconState.clear();
+    gGroup.iconFade.clear();
+    ++gGroup.iconGen;                      // 让上一批还在路上的回包作废
+    gGroup.pendingShow = false;
     gGroup.hover = -1;
     gGroup.scrollRow = 0;
 
@@ -2219,12 +2373,14 @@ void LoadGroupEntries() {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
-    const UINT px = static_cast<UINT>(std::lround(64.0f * g.dpiScale));
     for (const auto& e : entries) {
         gGroup.paths.push_back(e.path);
         gGroup.isDir.push_back(e.dir);
-        gGroup.icons.push_back(e.dir ? nullptr : WicToD2DBitmap(LoadIconWic(e.path, px).Get()));
     }
+    // 图标不在枚举时同步抠了：先留空，由工作线程按"可见优先"异步补齐（见上面的说明）
+    gGroup.icons.resize(gGroup.paths.size());          // 默认空 ComPtr
+    gGroup.iconState.assign(gGroup.paths.size(), static_cast<unsigned char>(0));
+    gGroup.iconFade.assign(gGroup.paths.size(), 1.0f);
 }
 
 void EnsureGroupFormats() {
@@ -2647,15 +2803,35 @@ void RenderGroup() {
         const float iconTop = tile.top + 8.0f * g.dpiScale;
         const D2D1_RECT_F iconRect{ iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize };
 
-        if (i < static_cast<int>(gGroup.isDir.size()) && gGroup.isDir[static_cast<size_t>(i)]) {
+        const bool isDirItem = i < static_cast<int>(gGroup.isDir.size()) && gGroup.isDir[static_cast<size_t>(i)];
+        if (isDirItem) {
             DrawFolderGlyph(g.dc.Get(), g.brush.Get(), iconRect, 1.0f);
-        } else if (i < static_cast<int>(gGroup.icons.size()) && gGroup.icons[static_cast<size_t>(i)]) {
-            g.dc->DrawBitmap(gGroup.icons[static_cast<size_t>(i)].Get(), iconRect, 1.0f,
-                             D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, nullptr, nullptr);
         } else {
-            g.brush->SetColor(HashColor(gGroup.paths[static_cast<size_t>(i)]));
-            g.dc->FillRoundedRectangle(D2D1::RoundedRect(iconRect, 9.0f * g.dpiScale,
-                                                         9.0f * g.dpiScale), g.brush.Get());
+            const bool hasIcon = i < static_cast<int>(gGroup.icons.size()) && gGroup.icons[static_cast<size_t>(i)];
+            const float fade = (i < static_cast<int>(gGroup.iconFade.size()))
+                                   ? gGroup.iconFade[static_cast<size_t>(i)] : 1.0f;
+            const unsigned char st = (i < static_cast<int>(gGroup.iconState.size()))
+                                         ? gGroup.iconState[static_cast<size_t>(i)] : 3;
+            // 还在加载 / 正在淡入 → 底下垫一块很淡的中性骨架（不是随机彩色块）
+            if (!hasIcon || fade < 1.0f) {
+                if (st == 3 && !hasIcon) {
+                    g.brush->SetColor(HashColor(gGroup.paths[static_cast<size_t>(i)]));   // 取图失败：保持原色块
+                } else {
+                    g.brush->SetColor(D2D1::ColorF(ink, ink, ink, 0.07f * (hasIcon ? (1.0f - fade) : 1.0f)));
+                }
+                g.dc->FillRoundedRectangle(D2D1::RoundedRect(iconRect, 9.0f * g.dpiScale,
+                                                             9.0f * g.dpiScale), g.brush.Get());
+            }
+            if (hasIcon) {
+                // 到位后从 0.94 倍、透明度 0 轻轻淡入到 1 倍
+                const float sc = 0.94f + 0.06f * fade;
+                const float icx = (iconRect.left + iconRect.right) * 0.5f;
+                const float icy = (iconRect.top + iconRect.bottom) * 0.5f;
+                const float ih = (iconRect.right - iconRect.left) * 0.5f * sc;
+                const D2D1_RECT_F dst = D2D1::RectF(icx - ih, icy - ih, icx + ih, icy + ih);
+                g.dc->DrawBitmap(gGroup.icons[static_cast<size_t>(i)].Get(), dst, fade,
+                                 D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, nullptr, nullptr);
+            }
         }
 
         std::wstring name = FileNameOf(gGroup.paths[static_cast<size_t>(i)]);
@@ -2711,6 +2887,7 @@ void HideGroup() {
     if (!gGroup.shown && !gGroup.hwnd) return;
     if (gGroupAnim.running && gGroupAnim.closing) return;   // 已经在退场，别重启动画
     gGroup.shown = false;
+    gGroup.pendingShow = false;    // 还在等首批图标就被关了：取消待显示的窗口
     gGroupOwnerItem = -1;          // 面板已关，下次点击重新走"展开"分支
     gGroup.hover = -1;
     gGroup.prevMouseDown = false;
@@ -2740,7 +2917,9 @@ void OpenGroup(const std::wstring& root, const std::wstring& title, bool pushPar
     if (!gGroup.hwnd) return;
     ResizeGroupTarget();
     if (!gGroup.bitmap) return;
-    const bool wasShown = gGroup.shown;
+    // 要看"窗口是不是真的在屏幕上"：可能上一次还处在 pendingShow（逻辑已打开、窗口还没显示），
+    // 这期间又点了另一个文件夹，这种情况必须重新走显示流程，否则窗口会一直不出现。
+    const bool wasShown = gGroup.shown && IsWindowVisible(gGroup.hwnd);
     gGroup.shown = true;
     gGroup.hover = -1;
     gGroup.prevMouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -2749,14 +2928,23 @@ void OpenGroup(const std::wstring& root, const std::wstring& title, bool pushPar
     RenderGroup();
 
     // 初次展开才播入场动画；同一面板里切换文件夹只换内容，不重播（否则会闪一下）。
-    // 注意顺序：先把透明度设成 0 再 ShowWindow，否则会有一帧完全可见的闪烁。
+    // 图标改为异步：先安排"可见的几格"去取图，再决定何时把窗口显示出来。
     CancelGroupCloseAnim();
+    RequestVisibleGroupIcons();
     if (wasShown) {
-        ResetGroupVisual();
-    } else {
+        ResetGroupVisual();                    // 切换文件夹：立刻显示新内容（骨架），图标到了再淡入
+        EnsureGroupFadeTimer();
+    } else if (AllVisibleGroupIconsReady()) {
+        // 可见项全是目录之类、根本不用取图 → 直接显示
         StartGroupAnim(false);
+        ShowWindow(gGroup.hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        // 等首批图标：最多 kGroupIconTimeoutMs。凑齐 → 立刻带真图标出现（骨架不露脸）；
+        // 超时 → StepGroupFades 里先显示面板（中性骨架 + 文件名），其余图标到位后淡入。
+        gGroup.pendingShow = true;
+        gGroup.showDeadline = GetTickCount() + kGroupIconTimeoutMs;
+        EnsureGroupFadeTimer();
     }
-    ShowWindow(gGroup.hwnd, SW_SHOWNOACTIVATE);
 
     if (!gGroup.watchOn) {
         gGroup.watchOn = true;
@@ -2826,6 +3014,8 @@ void GroupGoBack() {
     LoadGroupEntries();
     ResizeGroupTarget();
     PositionGroup();
+    RequestVisibleGroupIcons();
+    EnsureGroupFadeTimer();
     RenderGroup();
 }
 
@@ -2838,6 +3028,8 @@ void GroupScroll(int delta) {
     if (row == gGroup.scrollRow) return;
     gGroup.scrollRow = row;
     gGroup.hover = -1;
+    RequestVisibleGroupIcons();     // 新翻出来的那几格按需取图，已有的不会重复请求
+    EnsureGroupFadeTimer();
     RenderGroup();
 }
 
@@ -4633,6 +4825,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             StepGroupAnim();
             return 0;
         }
+        if (wp == kGroupFadeTimerId) {
+            StepGroupFades();
+            return 0;
+        }
         if (wp == kGroupWatchTimerId) {
             if (!gGroup.shown) return 0;
             const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -4679,6 +4875,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kFullscreenCheckMsg:
         CheckFullscreenState();
         return 0;
+
+    case kGroupIconMsg: {
+        // 工作线程取回的文件夹图标：wParam = gen<<16 | index，lParam = HBITMAP（失败时为 0）
+        const unsigned gen = static_cast<unsigned>(static_cast<WPARAM>(wp) >> 16) & 0xFFFFu;
+        const int idx = static_cast<int>(static_cast<WPARAM>(wp) & 0xFFFF);
+        HBITMAP hbm = reinterpret_cast<HBITMAP>(lp);
+        if (gen != (gGroup.iconGen & 0xFFFFu) || idx < 0 || idx >= static_cast<int>(gGroup.paths.size())) {
+            if (hbm) DeleteObject(hbm);           // 文件夹已切换 / 面板已重开 → 丢弃过期回包
+            return 0;
+        }
+        ComPtr<ID2D1Bitmap1> bmp = hbm ? GroupIconFromHBitmap(hbm, GroupIconPx()) : nullptr;
+        if (bmp) {
+            gGroup.icons[static_cast<size_t>(idx)] = bmp;
+            gGroup.iconState[static_cast<size_t>(idx)] = 2;
+            gGroup.iconFade[static_cast<size_t>(idx)] = 0.0f;   // 从透明开始淡入
+        } else if (idx < static_cast<int>(gGroup.iconState.size())) {
+            gGroup.iconState[static_cast<size_t>(idx)] = 3;
+        }
+        EnsureGroupFadeTimer();
+        StepGroupFades();          // 若这是首批最后一个 → 立刻把面板显示出来
+        return 0;
+    }
 
     case WM_SIZE: {
         const UINT w = LOWORD(lp);
