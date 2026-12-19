@@ -595,6 +595,7 @@ void HideLabel();
 void LaunchItem(int index);
 LRESULT CALLBACK GroupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void HideGroup();
+void StartGroupAnim(bool closing);      // 定义在下方"面板过渡动画"一节，StepGroupFades 先用到
 void StartPopupAnim(bool closing);
 void StepPopupAnim();
 void FinishHidePopup();
@@ -4885,7 +4886,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hbm) DeleteObject(hbm);           // 文件夹已切换 / 面板已重开 → 丢弃过期回包
             return 0;
         }
-        ComPtr<ID2D1Bitmap1> bmp = hbm ? GroupIconFromHBitmap(hbm, GroupIconPx()) : nullptr;
+        ComPtr<ID2D1Bitmap1> bmp;
+        if (hbm) bmp = GroupIconFromHBitmap(hbm, GroupIconPx());
         if (bmp) {
             gGroup.icons[static_cast<size_t>(idx)] = bmp;
             gGroup.iconState[static_cast<size_t>(idx)] = 2;
