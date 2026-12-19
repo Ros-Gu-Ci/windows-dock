@@ -30,6 +30,7 @@
 #include <dwrite.h>
 #include <wincodec.h>
 #include <uiautomation.h>
+#include <dbghelp.h>            // 仅用类型（MiniDumpWriteDump 运行时动态取，见 DockCrashFilter）
 
 #include <wrl/client.h>
 
@@ -439,6 +440,117 @@ void Dbg(const wchar_t* fmt, ...) {
         WideCharToMultiByte(CP_UTF8, 0, buf, -1, utf8.data(), need, nullptr, nullptr);
     }
     out << utf8 << "\n";
+}
+
+// ----------------------------------------------------------- 诊断：常开日志 ---
+// 和 Dbg() 分开：Dbg 只在 --debug 时写、且 Render() 每帧都调；这里平时也开着，
+// 只记低频的"生命周期 / 点击 / 启动"事件，写到 exe 同目录的 dock-life.log。
+// 任何失败都静默忽略，不影响 Dock 本身的行为。
+void LifeLog(const wchar_t* fmt, ...) {
+    wchar_t buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t line[1280];
+    swprintf_s(line, L"%04u-%02u-%02u %02u:%02u:%02u.%03u  [pid %lu]  %s\r\n",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+               static_cast<unsigned long>(GetCurrentProcessId()), buf);
+    const int need = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 1) return;
+    char utf8[4096];
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+
+    const std::wstring path = ExeDir() + L"\\dock-life.log";
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, utf8, static_cast<DWORD>(strlen(utf8)), &written, nullptr);
+    CloseHandle(h);
+}
+
+// ------------------------------------------------------- 诊断：未处理异常转储 ---
+// 未处理异常时写 minidump（exe 同目录 crash\ 下）并留一份文本摘要，然后返回
+// EXCEPTION_CONTINUE_SEARCH 交回系统默认处理（WER 照常）。全程只用栈上的定长缓冲 +
+// Win32 API，不在崩溃现场分配堆内存；dbghelp.dll 运行时 LoadLibrary，失败也不抛出。
+static LONG WINAPI DockCrashFilter(EXCEPTION_POINTERS* ep) {
+    wchar_t dir[MAX_PATH * 2]{};
+    const DWORD n = GetModuleFileNameW(nullptr, dir, ARRAYSIZE(dir));
+    if (n == 0 || n >= ARRAYSIZE(dir)) return EXCEPTION_CONTINUE_SEARCH;
+    wchar_t* slash = wcsrchr(dir, L'\\');
+    if (!slash) return EXCEPTION_CONTINUE_SEARCH;
+    slash[1] = 0;
+    wcsncat_s(dir, ARRAYSIZE(dir), L"crash", _TRUNCATE);
+    CreateDirectoryW(dir, nullptr);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+
+    wchar_t dumpPath[MAX_PATH * 3]{};
+    swprintf_s(dumpPath, L"%s\\Dock-%04u%02u%02u-%02u%02u%02u-%lu.dmp", dir,
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pid);
+
+    wchar_t info[640]{};
+    if (ep && ep->ExceptionRecord) {
+        const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+        swprintf_s(info, L"exception=0x%08lX address=0x%p thread=%lu",
+                   er->ExceptionCode, er->ExceptionAddress,
+                   static_cast<unsigned long>(GetCurrentThreadId()));
+    } else {
+        swprintf_s(info, L"exception=(null)");
+    }
+
+    // 1) 文本摘要：即使 dump 失败，也能看到异常码和地址
+    {
+        wchar_t txtPath[MAX_PATH * 3]{};
+        swprintf_s(txtPath, L"%s\\last-crash.txt", dir);
+        HANDLE tf = CreateFileW(txtPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (tf != INVALID_HANDLE_VALUE) {
+            wchar_t line[1024]{};
+            swprintf_s(line, L"%04u-%02u-%02u %02u:%02u:%02u  pid=%lu  %s  dump=%s\r\n",
+                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pid,
+                       info, dumpPath);
+            char utf8[2048]{};
+            WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+            DWORD wr = 0;
+            WriteFile(tf, utf8, static_cast<DWORD>(strlen(utf8)), &wr, nullptr);
+            CloseHandle(tf);
+        }
+    }
+
+    // 2) minidump
+    HANDLE file = CreateFileW(dumpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        using PfnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                                   PMINIDUMP_EXCEPTION_INFORMATION,
+                                                   PMINIDUMP_USER_STREAM_INFORMATION,
+                                                   PMINIDUMP_CALLBACK_INFORMATION);
+        HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+        if (dbg) {
+            auto fn = reinterpret_cast<PfnMiniDumpWriteDump>(
+                reinterpret_cast<void*>(GetProcAddress(dbg, "MiniDumpWriteDump")));
+            if (fn) {
+                MINIDUMP_EXCEPTION_INFORMATION mei{};
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = ep;
+                mei.ClientPointers = FALSE;
+                fn(GetCurrentProcess(), GetCurrentProcessId(), file,
+                   static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo),
+                   ep ? &mei : nullptr, nullptr, nullptr);
+            }
+            FreeLibrary(dbg);
+        }
+        CloseHandle(file);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 
@@ -2969,6 +3081,7 @@ void OpenGroupAtItem(int index) {
 // 完全按状态判断，不做双击时间判定，所以单击立刻响应、也不会手快误判。
 void ActivateItem(int index) {
     if (index < 0 || index >= ItemCount()) return;
+    LifeLog(L"ActivateItem idx=%d name=%s", index, FileNameOf(g.items[static_cast<size_t>(index)]).c_str());
     if (!IsDockItemGroup(index)) {
         LaunchItem(index);
         return;
@@ -3231,13 +3344,19 @@ void ShowLabelFor(int index) {
     const std::wstring text = FileNameOf(g.items[static_cast<size_t>(index)]);
     if (text.empty()) return;
 
-    static Gdiplus::FontFamily family(L"Microsoft YaHei UI");
+    // 注意：这里不能用 static Gdiplus::FontFamily 对象。
+    // 静态对象的析构注册在 atexit，要等 wWinMain 返回之后才运行；而 wWinMain 末尾已经先调了
+    // GdiplusShutdown()，GDI+ 内部的临界区已被销毁。退出时 ~FontFamily → GdipDeleteFontFamily
+    // 再去 EnterCriticalSection 就会在 ntdll 的临界区等待代码里访问空指针
+    // （0xc0000005，ntdll+0x1A12D，两次崩溃转储的寄存器完全一致：RAX=0、RDI=GdiPlus 的锁）。
+    // 改成进程级单例、故意不删除：保留"只构造一次"的性能，析构不发生，退出时由系统回收。
+    static Gdiplus::FontFamily* family = new Gdiplus::FontFamily(L"Microsoft YaHei UI");
     // 关键：字号必须落到"整数像素"。
     // 原来 10.5pt 在 125% 缩放下 = 10.5 × 96/72 × 1.25 = 17.5px，是半像素；
     // GDI+ 按浮点 em 栅格化，笔画落不到像素网格上，抗锯齿一混就成了"灰块"，
     // 中文小字尤其明显（加粗后更糊）。改成按 DPI 算出整数像素再建字体。
     const float fontPx = std::round(10.5f * (96.0f / 72.0f) * (g.dpiScale > 0.0f ? g.dpiScale : 1.0f));
-    Gdiplus::Font font(&family, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font font(family, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::StringFormat fmt;
     fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -3499,8 +3618,17 @@ void LaunchItem(int index) {
     sei.lpFile = path.c_str();
     sei.nShow = SW_SHOWNORMAL;
 
-    if (!ShellExecuteExW(&sei)) {
+    LifeLog(L"LaunchItem begin: idx=%d path=%s", index, path.c_str());
+    const DWORD t0 = GetTickCount();
+    const BOOL launched = ShellExecuteExW(&sei);
+    const DWORD t1 = GetTickCount();
+    const DWORD lastErr = launched ? 0 : GetLastError();
+    LifeLog(L"LaunchItem ShellExecuteExW ok=%d err=%lu took=%lu ms hProcess=%p",
+            static_cast<int>(launched), static_cast<unsigned long>(lastErr),
+            static_cast<unsigned long>(t1 - t0), sei.hProcess);
+    if (!launched) {
         MessageBoxW(g.hwnd, path.c_str(), L"无法启动该条目", MB_ICONWARNING | MB_OK);
+        LifeLog(L"LaunchItem failed; messagebox dismissed");
         return;
     }
     if (sei.hProcess) CloseHandle(sei.hProcess);
@@ -4683,6 +4811,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         const int idx = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         Dbg(L"lbtn down idx=%d", idx);
+        LifeLog(L"LButtonDown idx=%d x=%d y=%d", idx, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         g.suppressClick = false;
         if (idx >= 0 && idx < ItemCount()) {
             g.pressIndex = idx;
@@ -4717,6 +4846,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
         const int idx = HitTest(x, y);
+        LifeLog(L"LButtonUp idx=%d x=%d y=%d pressIndex=%d suppressClick=%d",
+                idx, x, y, g.pressIndex, static_cast<int>(g.suppressClick));
 
         // 文件夹面板开着时，点任何"非文件夹类"的槽位（其他应用 / 九宫格 / 加号）
         // 先把面板收掉。必须放在抬起时而不是按下时：按下就收会让 gGroup.shown 变 false，
@@ -4978,7 +5109,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_CLOSE:
+        LifeLog(L"WM_CLOSE received");
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_QUERYENDSESSION:
+        LifeLog(L"WM_QUERYENDSESSION flags=0x%llX", static_cast<unsigned long long>(lp));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
+    case WM_ENDSESSION:
+        LifeLog(L"WM_ENDSESSION ending=%d", static_cast<int>(wp));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+
     case WM_DESTROY:
+        LifeLog(L"WM_DESTROY (main window)");
         StopSmartWatch();
         StopFullscreenWatch();
         HidePopup();
@@ -5006,6 +5150,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && wcsstr(cmdLine, L"--debug")) gDebug = true;
 
+    SetUnhandledExceptionFilter(DockCrashFilter);
+    LifeLog(L"wWinMain start; cmd=%s", cmdLine ? cmdLine : L"");
+    if (cmdLine && wcsstr(cmdLine, L"--crash-test")) {
+        // 诊断自测：故意触发一次访问违例，验证 DockCrashFilter 能写出 dump。
+        LifeLog(L"--crash-test: deliberately raising access violation");
+        volatile int* crashPtr = nullptr;
+        *crashPtr = 1;
+        return 0;
+    }
+
     if (auto setCtx = reinterpret_cast<BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT)>(
             GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"))) {
         const BOOL ok = setCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -5020,6 +5174,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        LifeLog(L"another instance already running (mutex exists) -> exit 0");
         if (mutex) CloseHandle(mutex);
         CoUninitialize();
         return 0;
@@ -5029,6 +5184,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     LoadItems();
     Dbg(L"start items=%zu material=%d edge=%d size=%d",
         g.items.size(), s.material, s.edge, s.iconSize);
+    LifeLog(L"settings loaded: items=%zu material=%d edge=%d iconSize=%d alwaysHide=%d smartHide=%d",
+            g.items.size(), s.material, s.edge, s.iconSize, static_cast<int>(s.alwaysHide), static_cast<int>(s.smartHide));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -5070,6 +5227,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     Dbg(L"geom scale=%.2f box=%u x %u slots=%d size=%d", g.dpiScale, g.width, g.height, SlotCount(), s.iconSize);
 
     if (FAILED(CreateDeviceResources())) {
+        LifeLog(L"CreateDeviceResources failed -> error box, exit 1");
         MessageBoxW(g.hwnd, L"图形设备初始化失败（D3D11 / D2D / DComp）。", L"Dock", MB_ICONERROR);
         DestroyWindow(g.hwnd);
         if (mutex) CloseHandle(mutex);
@@ -5077,11 +5235,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
         return 1;
     }
 
+    LifeLog(L"CreateDeviceResources ok, ReloadIcons begin (%zu items)", g.items.size());
+    const DWORD reloadT0 = GetTickCount();
     ReloadIcons();
+    LifeLog(L"ReloadIcons done in %lu ms", static_cast<unsigned long>(GetTickCount() - reloadT0));
     ApplyMaterial();
     AddTrayIcon();
 
     ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
+    LifeLog(L"dock window shown; hwnd=%p", g.hwnd);
     g.opacity = 0.0f;
     StartAnimTimer();
     Render();
@@ -5096,13 +5258,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     g.clockDay = now.wDay;
     g.clockTimerOn = true;
     SetTimer(g.hwnd, kClockTimerId, kClockPollMs, nullptr);
+    LifeLog(L"entering message loop");
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    for (;;) {
+        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got <= 0) {
+            LifeLog(L"message loop exit: GetMessage=%d lastErr=%lu msg=0x%X wParam=0x%llX",
+                    static_cast<int>(got), static_cast<unsigned long>(GetLastError()), msg.message,
+                    static_cast<unsigned long long>(msg.wParam));
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    LifeLog(L"cleanup begin");
     HideLabel();
     if (gLabel.hwnd) DestroyWindow(gLabel.hwnd);
     HidePopup();
@@ -5110,7 +5281,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     HideGroup();
     if (gGroup.hwnd) DestroyWindow(gGroup.hwnd);
     DestroyIcon(g.trayIcon);
+    LifeLog(L"calling GdiplusShutdown");
     Gdiplus::GdiplusShutdown(gdiplusToken);
+    LifeLog(L"GdiplusShutdown done; wWinMain about to return %d", static_cast<int>(msg.wParam));
     if (mutex) CloseHandle(mutex);
     CoUninitialize();
     return static_cast<int>(msg.wParam);
