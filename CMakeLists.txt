@@ -19,7 +19,12 @@ target_link_libraries(Dock PRIVATE
     d3d11 dxgi d2d1 dcomp dwmapi shell32 ole32 user32 gdi32)
 
 if (MSVC)
-    target_link_options(Dock PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/dock.manifest")
+    target_link_libraries(Dock PRIVATE delayimp)
+    target_link_options(Dock PRIVATE
+        "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/dock.manifest"
+        "/DELAYLOAD:gdiplus.dll"
+        "/DELAYLOAD:comdlg32.dll"
+        "/DELAYLOAD:dwrite.dll")
     target_compile_options(Dock PRIVATE /W4 /permissive- /utf-8 /EHsc)
     # Release 优化
     target_compile_options(Dock PRIVATE $<$<CONFIG:Release>:/O2 /GL>)

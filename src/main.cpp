@@ -38,6 +38,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
@@ -97,6 +98,7 @@ constexpr UINT kAnimIntervalMs = 15;
 constexpr UINT kTrayMsg = WM_APP + 10;
 constexpr UINT kFullscreenCheckMsg = WM_APP + 11;
 constexpr UINT kGroupIconMsg = WM_APP + 12;        // 工作线程回传文件夹图标（wParam=gen<<16|idx, lParam=HBITMAP）
+constexpr UINT kDockIconMsg = WM_APP + 13;         // 工作线程回传主栏图标（lParam=DockIconReply*）
 constexpr DWORD kGroupIconTimeoutMs = 120;         // 首批图标最多等这么久，超时先显示（中性骨架 + 名字）
 constexpr float kGroupIconFadeMs = 120.0f;         // 单个图标从骨架淡入的时长
 constexpr UINT kFullscreenPollMs = 1000;
@@ -237,6 +239,7 @@ struct DockState {
     float opacity = 1.0f;                            // 整体淡入 / 淡出
     float opacityTarget = 1.0f;
     std::vector<ItemAnim> anims;
+    unsigned iconGen = 0;                            // 主栏图标代次，丢弃过期的异步回包
 
     int hover = -1;
     int pressIndex = -1;    // 鼠标按下时的槽位（用于拖动排序）
@@ -408,6 +411,39 @@ PopupState gPopup;
 GroupState gGroup;
 Settings s;
 bool gDebug = false;
+ULONG_PTR gGdiplusToken = 0;
+std::atomic<unsigned> gLatestIconGen{ 0 };
+
+bool EnsureGdiplus() {
+    if (gGdiplusToken) return true;
+    Gdiplus::GdiplusStartupInput input;
+    return Gdiplus::GdiplusStartup(&gGdiplusToken, &input, nullptr) == Gdiplus::Ok;
+}
+
+bool EnsureWic() {
+    if (g.wic) return true;
+    const HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        __uuidof(IWICImagingFactory),
+        reinterpret_cast<void**>(g.wic.GetAddressOf()));
+    if (FAILED(hr)) {
+        g.wic.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool EnsureDWrite() {
+    if (g.dwrite) return true;
+    const HRESULT hr = DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g.dwrite.GetAddressOf()));
+    if (FAILED(hr)) {
+        g.dwrite.Reset();
+        return false;
+    }
+    return true;
+}
 // ------------------------------------------------------------------- misc ---
 std::wstring ExePath() {
     wchar_t buf[MAX_PATH * 4]{};
@@ -598,6 +634,7 @@ bool IsLaunchableFile(const std::wstring& name) {
 // ----------------------------------------------------------------- config ---
 std::wstring ItemsPath() { return ExeDir() + L"\\dock-items.txt"; }
 std::wstring SettingsPath() { return ExeDir() + L"\\dock-settings.ini"; }
+std::wstring IconCachePath() { return ExeDir() + L"\\dock-icons.cache"; }
 
 void LoadItems() {
     std::ifstream in(ItemsPath(), std::ios::binary);
@@ -860,14 +897,14 @@ void ApplyMaterial() {
 // 这里按内容包围盒裁掉空白与白边，再等比放大铺满方形画布；判定条件严格（内容占画布
 // 不足 85% 才处理），像 Steam / Edge 那种本来就铺满的图标完全不受影响。
 // 失败时返回空，调用方继续用原图，行为与改动前一致。
-ComPtr<IWICBitmap> NormalizeIconWic(IWICBitmap* src, UINT px) {
-    if (!src || !g.wic || px == 0) return nullptr;
+ComPtr<IWICBitmap> NormalizeIconWic(IWICImagingFactory* wic, IWICBitmap* src, UINT px) {
+    if (!wic || !src || px == 0) return nullptr;
 
     UINT sw = 0, sh = 0;
     if (FAILED(src->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return nullptr;
 
     ComPtr<IWICFormatConverter> conv;
-    if (FAILED(g.wic->CreateFormatConverter(&conv))) return nullptr;
+    if (FAILED(wic->CreateFormatConverter(&conv))) return nullptr;
     if (FAILED(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                 nullptr, 0.0, WICBitmapPaletteTypeCustom)))
         return nullptr;
@@ -903,8 +940,8 @@ ComPtr<IWICBitmap> NormalizeIconWic(IWICBitmap* src, UINT px) {
     if (cw * 100 >= sw * 65 || chh * 100 >= sh * 65) return nullptr;
 
     ComPtr<IWICBitmap> cropped;
-    if (FAILED(g.wic->CreateBitmapFromSourceRect(conv.Get(), static_cast<UINT>(minX),
-                                                 static_cast<UINT>(minY), cw, chh, &cropped)))
+    if (FAILED(wic->CreateBitmapFromSourceRect(conv.Get(), static_cast<UINT>(minX),
+                                               static_cast<UINT>(minY), cw, chh, &cropped)))
         return nullptr;
 
     const double scale = static_cast<double>(px) / static_cast<double>(cw > chh ? cw : chh);
@@ -916,7 +953,7 @@ ComPtr<IWICBitmap> NormalizeIconWic(IWICBitmap* src, UINT px) {
     const UINT nh = static_cast<UINT>(nhL);
 
     ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(g.wic->CreateBitmapScaler(&scaler))) return nullptr;
+    if (FAILED(wic->CreateBitmapScaler(&scaler))) return nullptr;
     if (FAILED(scaler->Initialize(cropped.Get(), nw, nh, WICBitmapInterpolationModeHighQualityCubic)))
         return nullptr;
 
@@ -925,8 +962,8 @@ ComPtr<IWICBitmap> NormalizeIconWic(IWICBitmap* src, UINT px) {
         return nullptr;
 
     ComPtr<IWICBitmap> square;
-    if (FAILED(g.wic->CreateBitmap(px, px, GUID_WICPixelFormat32bppPBGRA,
-                                   WICBitmapCacheOnDemand, &square)))
+    if (FAILED(wic->CreateBitmap(px, px, GUID_WICPixelFormat32bppPBGRA,
+                                 WICBitmapCacheOnDemand, &square)))
         return nullptr;
 
     WICRect all{ 0, 0, static_cast<INT>(px), static_cast<INT>(px) };
@@ -947,9 +984,181 @@ ComPtr<IWICBitmap> NormalizeIconWic(IWICBitmap* src, UINT px) {
     return square;
 }
 
+constexpr uint32_t kIconCacheMagic = 0x43494B44u;   // 'DKIC'
+constexpr uint32_t kIconCacheVersion = 1u;
+constexpr UINT kIconCacheMaxDim = 512u;
 
-ComPtr<IWICBitmap> LoadIconWic(const std::wstring& path, UINT px) {
-    if (!g.wic) return nullptr;
+struct IconCacheFileHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t px;
+    uint32_t count;
+};
+
+struct IconCacheEntryHeader {
+    uint32_t pathBytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reserved;
+    uint64_t fileSize;
+    uint64_t lastWrite;
+};
+
+struct CachedIconData {
+    std::wstring path;
+    UINT width = 0;
+    UINT height = 0;
+    uint64_t fileSize = 0;
+    uint64_t lastWrite = 0;
+    std::vector<BYTE> pbgra;   // 归一化后的 32bpp PBGRA 像素（stride = width * 4）
+};
+
+struct DockIconWorkItem {
+    int index = 0;
+    std::wstring path;
+    bool hasCache = false;
+    bool needExtract = false;
+    uint64_t curSize = 0;
+    uint64_t curWrite = 0;
+    CachedIconData cached;
+};
+
+struct DockIconBatchJob {
+    unsigned gen = 0;
+    UINT px = 0;
+    bool forceRefresh = false;
+    bool pruneCache = false;
+    HWND notify = nullptr;
+    std::vector<DockIconWorkItem> items;
+};
+
+struct DockIconReply {
+    unsigned gen = 0;
+    int index = 0;
+    std::wstring path;
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<BYTE> pbgra;
+};
+
+bool GetFileStamp(const std::wstring& path, uint64_t* fileSize, uint64_t* lastWrite) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        *fileSize = 0;
+        *lastWrite = 0;
+        return false;
+    }
+    *fileSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                static_cast<uint64_t>(fad.nFileSizeLow);
+    *lastWrite = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                 static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    return true;
+}
+
+std::vector<CachedIconData> LoadIconCacheFile(UINT expectPx) {
+    std::vector<CachedIconData> out;
+    std::ifstream in(IconCachePath(), std::ios::binary);
+    if (!in) return out;
+
+    IconCacheFileHeader fh{};
+    if (!in.read(reinterpret_cast<char*>(&fh), sizeof(fh))) return out;
+    if (fh.magic != kIconCacheMagic || fh.version != kIconCacheVersion ||
+        fh.px != expectPx || fh.count > 512u) {
+        return out;
+    }
+
+    out.reserve(fh.count);
+    for (uint32_t i = 0; i < fh.count; ++i) {
+        IconCacheEntryHeader eh{};
+        if (!in.read(reinterpret_cast<char*>(&eh), sizeof(eh))) return {};
+        if (eh.pathBytes == 0 || eh.pathBytes > 4096u ||
+            eh.width == 0 || eh.height == 0 ||
+            eh.width > kIconCacheMaxDim || eh.height > kIconCacheMaxDim) {
+            return {};
+        }
+
+        std::string pathUtf8(eh.pathBytes, '\0');
+        if (!in.read(pathUtf8.data(), static_cast<std::streamsize>(eh.pathBytes))) return {};
+
+        const size_t pixelBytes = static_cast<size_t>(eh.width) * static_cast<size_t>(eh.height) * 4u;
+        std::vector<BYTE> pixels(pixelBytes);
+        if (!in.read(reinterpret_cast<char*>(pixels.data()),
+                     static_cast<std::streamsize>(pixelBytes))) {
+            return {};
+        }
+
+        CachedIconData item;
+        item.path = Utf8ToWide(pathUtf8);
+        item.width = eh.width;
+        item.height = eh.height;
+        item.fileSize = eh.fileSize;
+        item.lastWrite = eh.lastWrite;
+        item.pbgra = std::move(pixels);
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+void SaveIconCacheFile(UINT px, const std::vector<DockIconWorkItem>& items, unsigned gen) {
+    struct OutEntry {
+        std::string pathUtf8;
+        const CachedIconData* data;
+    };
+    std::vector<OutEntry> valid;
+    valid.reserve(items.size());
+    for (const auto& it : items) {
+        if (valid.size() >= 512u) break;
+        const auto& e = it.cached;
+        const size_t need = static_cast<size_t>(e.width) * static_cast<size_t>(e.height) * 4u;
+        if (!it.hasCache || e.path.empty() || e.width == 0 || e.height == 0 ||
+            e.width > kIconCacheMaxDim || e.height > kIconCacheMaxDim ||
+            e.pbgra.size() != need) {
+            continue;
+        }
+        std::string pathUtf8 = WideToUtf8(e.path);
+        if (pathUtf8.empty() || pathUtf8.size() > 4096u) continue;
+        valid.push_back(OutEntry{ std::move(pathUtf8), &e });
+    }
+
+    const std::wstring dst = IconCachePath();
+    const std::wstring tmp = dst + L"." + std::to_wstring(gen) + L".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+
+        const IconCacheFileHeader fh{
+            kIconCacheMagic, kIconCacheVersion, px, static_cast<uint32_t>(valid.size())
+        };
+        out.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
+
+        for (const auto& entry : valid) {
+            const CachedIconData& e = *entry.data;
+            IconCacheEntryHeader eh{};
+            eh.pathBytes = static_cast<uint32_t>(entry.pathUtf8.size());
+            eh.width = e.width;
+            eh.height = e.height;
+            eh.fileSize = e.fileSize;
+            eh.lastWrite = e.lastWrite;
+            out.write(reinterpret_cast<const char*>(&eh), sizeof(eh));
+            out.write(entry.pathUtf8.data(), static_cast<std::streamsize>(entry.pathUtf8.size()));
+            out.write(reinterpret_cast<const char*>(e.pbgra.data()),
+                      static_cast<std::streamsize>(e.pbgra.size()));
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            DeleteFileW(tmp.c_str());
+            return;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+bool ExtractIconPbgra(IWICImagingFactory* wic, const std::wstring& path, UINT px,
+                      UINT* outW, UINT* outH, std::vector<BYTE>* outPbgra) {
+    if (!wic || px == 0) return false;
 
     ComPtr<IShellItemImageFactory2> factory;
     HRESULT hr = SHCreateItemFromParsingName(path.c_str(), nullptr,
@@ -957,7 +1166,7 @@ ComPtr<IWICBitmap> LoadIconWic(const std::wstring& path, UINT px) {
                                              reinterpret_cast<void**>(factory.GetAddressOf()));
     if (FAILED(hr) || !factory) {
         Dbg(L"parse hr=0x%08X %s", hr, path.c_str());
-        return nullptr;
+        return false;
     }
 
     HBITMAP hbm = nullptr;
@@ -965,23 +1174,50 @@ ComPtr<IWICBitmap> LoadIconWic(const std::wstring& path, UINT px) {
     hr = factory->GetImage(want, 0x4 | 0x1, &hbm);
     if (FAILED(hr) || !hbm) {
         Dbg(L"getimage hr=0x%08X %s", hr, path.c_str());
-        return nullptr;
+        return false;
     }
 
     ComPtr<IWICBitmap> wicBitmap;
-    hr = g.wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
+    hr = wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
     DeleteObject(hbm);
-    if (FAILED(hr)) {
+    if (FAILED(hr) || !wicBitmap) {
         Dbg(L"wic hr=0x%08X %s", hr, path.c_str());
-        return nullptr;
+        return false;
     }
 
     // 归一化：把"居中小图 + 白边"的图标裁到内容包围盒再铺满；本来就满的图标原样返回
-    if (ComPtr<IWICBitmap> normalized = NormalizeIconWic(wicBitmap.Get(), px)) {
+    ComPtr<IWICBitmap> finalBmp = NormalizeIconWic(wic, wicBitmap.Get(), px);
+    if (finalBmp) {
         Dbg(L"icon normalized: %s", path.c_str());
-        return normalized;
+    } else {
+        finalBmp = wicBitmap;
     }
-    return wicBitmap;
+
+    UINT w = 0, h = 0;
+    if (FAILED(finalBmp->GetSize(&w, &h)) || w == 0 || h == 0 ||
+        w > kIconCacheMaxDim || h > kIconCacheMaxDim) {
+        return false;
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(finalBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    const UINT stride = w * 4u;
+    std::vector<BYTE> pixels(static_cast<size_t>(stride) * h);
+    if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()),
+                                pixels.data()))) {
+        return false;
+    }
+
+    *outW = w;
+    *outH = h;
+    *outPbgra = std::move(pixels);
+    return true;
 }
 
 ComPtr<ID2D1Bitmap1> WicToD2DBitmap(IWICBitmapSource* src) {
@@ -992,6 +1228,19 @@ ComPtr<ID2D1Bitmap1> WicToD2DBitmap(IWICBitmapSource* src) {
         96.0f, 96.0f);
     ComPtr<ID2D1Bitmap1> out;
     if (FAILED(g.dc->CreateBitmapFromWicBitmap(src, &props, &out))) return nullptr;
+    return out;
+}
+
+ComPtr<ID2D1Bitmap1> PbgraToD2DBitmap(const BYTE* pixels, UINT w, UINT h) {
+    if (!pixels || w == 0 || h == 0 || !g.dc) return nullptr;
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap1> out;
+    if (FAILED(g.dc->CreateBitmap(D2D1::SizeU(w, h), pixels, w * 4u, &props, &out))) {
+        return nullptr;
+    }
     return out;
 }
 
@@ -1019,74 +1268,181 @@ void DrawFolderGlyph(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* brush,
     dc->FillRoundedRectangle(body, brush);
 }
 
-// 预渲染"倒影"：垂直翻转 + 自上而下渐隐（预乘 alpha）。
-// 放在加载期做，绘制期只是 DrawBitmap，静止时依旧 0 帧、悬停动画零额外开销。
-ComPtr<IWICBitmap> MakeReflectionWic(IWICBitmapSource* src, UINT w, UINT h, float maxAlpha) {
-    if (!g.wic || !src || w == 0 || h == 0) return nullptr;
+// 预渲染"倒影"：直接从 PBGRA 像素做垂直翻转 + 缩图 + 二次渐隐，无需 WIC，
+// 且只在 s.reflection 开启时才调用。
+ComPtr<ID2D1Bitmap1> MakeReflectionD2DFromPbgra(const BYTE* src, UINT sw, UINT sh,
+                                                UINT rh, float maxAlpha) {
+    if (!src || sw == 0 || sh == 0 || rh == 0 || !g.dc) return nullptr;
+    const UINT stride = sw * 4u;
+    std::vector<BYTE> dst(static_cast<size_t>(stride) * rh, 0);
 
-    ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(g.wic->CreateBitmapScaler(&scaler))) return nullptr;
-    if (FAILED(scaler->Initialize(src, w, h, WICBitmapInterpolationModeFant))) return nullptr;
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(g.wic->CreateFormatConverter(&conv))) return nullptr;
-    if (FAILED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        return nullptr;
-    }
-
-    const UINT stride = w * 4;
-    std::vector<BYTE> pixels(static_cast<size_t>(stride) * h);
-    if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) {
-        return nullptr;
-    }
-
-    ComPtr<IWICBitmap> out;
-    if (FAILED(g.wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &out))) {
-        return nullptr;
-    }
-
-    WICRect rc{ 0, 0, static_cast<INT>(w), static_cast<INT>(h) };
-    ComPtr<IWICBitmapLock> lock;
-    if (FAILED(out->Lock(&rc, WICBitmapLockWrite, &lock))) return nullptr;
-
-    BYTE* dst = nullptr;
-    UINT cap = 0, dstStride = 0;
-    if (FAILED(lock->GetDataPointer(&cap, &dst)) || FAILED(lock->GetStride(&dstStride))) return nullptr;
-
-    for (UINT y = 0; y < h; ++y) {
-        const float t = 1.0f - static_cast<float>(y) / static_cast<float>(h);
+    for (UINT y = 0; y < rh; ++y) {
+        const float t = 1.0f - static_cast<float>(y) / static_cast<float>(rh);
         const float a = maxAlpha * t * t;                       // 二次渐隐，越往下越淡
-        const BYTE* srow = pixels.data() + static_cast<size_t>(h - 1 - y) * stride;
-        BYTE* drow = dst + static_cast<size_t>(y) * dstStride;
-        for (UINT x = 0; x < w * 4; ++x) drow[x] = static_cast<BYTE>(srow[x] * a);
+        const UINT y0 = (y * sh) / rh;
+        const UINT y1 = std::max(y0 + 1u, ((y + 1u) * sh) / rh);
+        const UINT count = std::min(sh, y1) - y0;
+        BYTE* drow = dst.data() + static_cast<size_t>(y) * stride;
+
+        for (UINT x = 0; x < sw; ++x) {
+            uint32_t sb = 0, sg = 0, sr = 0, sa = 0;
+            for (UINT sy = y0; sy < y0 + count; ++sy) {
+                const UINT flipped = sh - 1u - sy;
+                const BYTE* p = src + static_cast<size_t>(flipped) * stride +
+                                static_cast<size_t>(x) * 4u;
+                sb += p[0];
+                sg += p[1];
+                sr += p[2];
+                sa += p[3];
+            }
+            const float inv = a / static_cast<float>(count);
+            drow[x * 4u + 0u] = static_cast<BYTE>(std::min(255.0f, static_cast<float>(sb) * inv));
+            drow[x * 4u + 1u] = static_cast<BYTE>(std::min(255.0f, static_cast<float>(sg) * inv));
+            drow[x * 4u + 2u] = static_cast<BYTE>(std::min(255.0f, static_cast<float>(sr) * inv));
+            drow[x * 4u + 3u] = static_cast<BYTE>(std::min(255.0f, static_cast<float>(sa) * inv));
+        }
     }
-    return out;
+    return PbgraToD2DBitmap(dst.data(), sw, rh);
 }
 
-void ReloadIcons() {
-    g.icons.clear();
-    g.reflections.clear();
-    const UINT px = static_cast<UINT>(s.iconSize * 2.0f * g.dpiScale);
-    const UINT rh = std::max<UINT>(4, static_cast<UINT>(std::lround(px * 0.42f)));
+// 后台线程：对未命中或文件时间戳变更的图标走 Shell + WIC 取图，完成后回传 UI 并写回磁盘缓存。
+// 命中且全部未过期时直接退出，连 COM / WIC 都不会初始化。
+DWORD WINAPI DockIconBatchWorker(LPVOID param) {
+    DockIconBatchJob* job = static_cast<DockIconBatchJob*>(param);
+    if (!job) return 0;
 
-    for (const auto& path : g.items) {
-        ComPtr<IWICBitmap> src = LoadIconWic(path, px);
-        if (!src) {
-            g.icons.push_back(nullptr);
-            g.reflections.push_back(nullptr);
-            continue;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    bool anyExtract = false;
+    for (auto& it : job->items) {
+        if (gLatestIconGen.load(std::memory_order_acquire) != job->gen) {
+            delete job;
+            return 0;
         }
-        g.icons.push_back(WicToD2DBitmap(src.Get()));
-
-        UINT iw = px, ih = px;
-        if (FAILED(src->GetSize(&iw, &ih)) || iw == 0) { iw = px; ih = px; }
-        ComPtr<IWICBitmap> refl = MakeReflectionWic(src.Get(), iw, rh, 0.55f);
-        g.reflections.push_back(WicToD2DBitmap(refl.Get()));
+        GetFileStamp(it.path, &it.curSize, &it.curWrite);
+        it.needExtract = job->forceRefresh || !it.hasCache ||
+                         it.curSize != it.cached.fileSize ||
+                         it.curWrite != it.cached.lastWrite;
+        if (it.needExtract) anyExtract = true;
     }
+
+    if (!anyExtract) {
+        if (job->pruneCache && gLatestIconGen.load(std::memory_order_acquire) == job->gen) {
+            SaveIconCacheFile(job->px, job->items, job->gen);
+        }
+        delete job;
+        return 0;
+    }
+
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool cacheDirty = false;
+    {
+        ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                       __uuidof(IWICImagingFactory),
+                                       reinterpret_cast<void**>(wic.GetAddressOf()))) && wic) {
+            for (auto& it : job->items) {
+                if (gLatestIconGen.load(std::memory_order_acquire) != job->gen) break;
+                if (!it.needExtract) continue;
+
+                UINT w = 0, h = 0;
+                std::vector<BYTE> pixels;
+                if (!ExtractIconPbgra(wic.Get(), it.path, job->px, &w, &h, &pixels)) continue;
+
+                it.hasCache = true;
+                it.cached.path = it.path;
+                it.cached.width = w;
+                it.cached.height = h;
+                it.cached.fileSize = it.curSize;
+                it.cached.lastWrite = it.curWrite;
+                it.cached.pbgra = pixels;
+                cacheDirty = true;
+
+                auto* reply = new DockIconReply{ job->gen, it.index, it.path, w, h, std::move(pixels) };
+                if (!PostMessageW(job->notify, kDockIconMsg, 0, reinterpret_cast<LPARAM>(reply))) {
+                    delete reply;
+                }
+            }
+        }
+    }   // wic 必须在 CoUninitialize 之前释放
+    if (SUCCEEDED(co)) CoUninitialize();
+
+    if ((cacheDirty || job->pruneCache) &&
+        gLatestIconGen.load(std::memory_order_acquire) == job->gen) {
+        SaveIconCacheFile(job->px, job->items, job->gen);
+    }
+
+    delete job;
+    return 0;
+}
+
+size_t ReloadIcons(bool forceRefresh = false) {
+    const unsigned gen = ++g.iconGen;
+    gLatestIconGen.store(gen, std::memory_order_release);
+
+    const bool keepExisting = forceRefresh && g.icons.size() == g.items.size();
+    if (!keepExisting) {
+        g.icons.assign(g.items.size(), nullptr);
+        g.reflections.assign(g.items.size(), nullptr);
+    } else if (!s.reflection) {
+        g.reflections.assign(g.items.size(), nullptr);
+    }
+
+    const UINT px = static_cast<UINT>(s.iconSize * 2.0f * g.dpiScale);
+    const UINT rh = std::max<UINT>(4u, static_cast<UINT>(std::lround(px * 0.42f)));
+
+    std::vector<CachedIconData> diskCache = forceRefresh
+        ? std::vector<CachedIconData>{}
+        : LoadIconCacheFile(px);
+
+    auto* job = new DockIconBatchJob{};
+    job->gen = gen;
+    job->px = px;
+    job->forceRefresh = forceRefresh;
+    job->notify = g.hwnd;
+    job->items.reserve(g.items.size());
+
+    size_t cacheHits = 0;
+    for (size_t i = 0; i < g.items.size(); ++i) {
+        const std::wstring& path = g.items[i];
+        DockIconWorkItem wi;
+        wi.index = static_cast<int>(i);
+        wi.path = path;
+
+        for (size_t k = 0; k < diskCache.size(); ++k) {
+            if (_wcsicmp(diskCache[k].path.c_str(), path.c_str()) != 0) continue;
+            const CachedIconData& hit = diskCache[k];
+            g.icons[i] = PbgraToD2DBitmap(hit.pbgra.data(), hit.width, hit.height);
+            if (s.reflection && g.icons[i]) {
+                g.reflections[i] = MakeReflectionD2DFromPbgra(
+                    hit.pbgra.data(), hit.width, hit.height, rh, 0.55f);
+            }
+            if (g.icons[i]) {
+                wi.hasCache = true;
+                wi.cached = hit;
+                ++cacheHits;
+            }
+            break;
+        }
+        job->items.push_back(std::move(wi));
+    }
+
+    job->pruneCache = !forceRefresh && (diskCache.size() > cacheHits);
 
     g.anims.assign(static_cast<size_t>(SlotCount()), ItemAnim{});
     if (g.hover >= SlotCount()) g.hover = -1;   // 条目减少后避免残留悬停态
+
+    if (!job->items.empty() && g.hwnd) {
+        HANDLE th = CreateThread(nullptr, 0, DockIconBatchWorker, job, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            delete job;
+        }
+    } else {
+        delete job;
+    }
+    return cacheHits;
 }
 
 // ------------------------------------------------------------------ layout ---
@@ -1308,10 +1664,6 @@ HRESULT CreateDeviceResources() {
     hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g.d2dFactory.GetAddressOf());
     if (FAILED(hr)) return hr;
 
-    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                             reinterpret_cast<IUnknown**>(g.dwrite.GetAddressOf()));
-    if (FAILED(hr)) g.dwrite.Reset();
-
     ComPtr<IDXGIDevice> dxgiDevice;
     hr = g.d3d.As(&dxgiDevice);
     if (FAILED(hr)) return hr;
@@ -1368,11 +1720,6 @@ HRESULT CreateDeviceResources() {
     hr = g.compDevice->Commit();
     if (FAILED(hr)) return hr;
 
-    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                          __uuidof(IWICImagingFactory),
-                          reinterpret_cast<void**>(g.wic.GetAddressOf()));
-    if (FAILED(hr)) g.wic.Reset();
-
     return CreateTargetBitmap();
 }
 // ------------------------------------------------------------------ render ---
@@ -1408,7 +1755,7 @@ float InkFor(int material) { return (material == 3 || material == 0) ? 0.15f : 1
 float InkW() { return InkFor(s.material); }
 
 void EnsureClockFormats() {
-    if (!g.dwrite) return;
+    if (!EnsureDWrite()) return;
     const float base = std::max(10.0f, static_cast<float>(IconBox()) * 0.31f);
     const int box = IconBox();
     if (g.clockTime && g.clockDate && g.clockFormatSize == box) return;
@@ -1438,7 +1785,7 @@ void EnsureClockFormats() {
 }
 
 void DrawClock(int index, float opacity) {
-    if (!g.dc || !g.dwrite) return;
+    if (!g.dc || !EnsureDWrite()) return;
     EnsureClockFormats();
     if (!g.clockTime || !g.clockDate) return;
 
@@ -1803,7 +2150,7 @@ bool PopupHitRect(const D2D1_RECT_F& r, int x, int y) {
 }
 
 void EnsurePopupFormats() {
-    if (!g.dwrite) return;
+    if (!EnsureDWrite()) return;
     if (!gPopup.title) {
         g.dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
@@ -2363,12 +2710,16 @@ int GroupVisibleEnd() {
 
 // UI 线程：HBITMAP →（归一化）→ D2D 位图
 ComPtr<ID2D1Bitmap1> GroupIconFromHBitmap(HBITMAP hbm, UINT px) {
-    if (!hbm || !g.wic) return nullptr;
+    if (!hbm) return nullptr;
+    if (!EnsureWic()) {
+        DeleteObject(hbm);
+        return nullptr;
+    }
     ComPtr<IWICBitmap> wicBitmap;
     const HRESULT hr = g.wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
     DeleteObject(hbm);
     if (FAILED(hr) || !wicBitmap) return nullptr;
-    if (ComPtr<IWICBitmap> normalized = NormalizeIconWic(wicBitmap.Get(), px)) {
+    if (ComPtr<IWICBitmap> normalized = NormalizeIconWic(g.wic.Get(), wicBitmap.Get(), px)) {
         return WicToD2DBitmap(normalized.Get());
     }
     return WicToD2DBitmap(wicBitmap.Get());
@@ -2497,7 +2848,7 @@ void LoadGroupEntries() {
 }
 
 void EnsureGroupFormats() {
-    if (!g.dwrite) return;
+    if (!EnsureDWrite()) return;
     if (gGroup.formatDpi == g.dpiScale && gGroup.titleFmt) return;
     gGroup.formatDpi = g.dpiScale;
     gGroup.titleFmt.Reset();
@@ -3343,6 +3694,7 @@ void ShowLabelFor(int index) {
 
     const std::wstring text = FileNameOf(g.items[static_cast<size_t>(index)]);
     if (text.empty()) return;
+    if (!EnsureGdiplus()) return;
 
     // 注意：这里不能用 static Gdiplus::FontFamily 对象。
     // 静态对象的析构注册在 atexit，要等 wWinMain 返回之后才运行；而 wWinMain 末尾已经先调了
@@ -4640,6 +4992,8 @@ void HandleCommand(int cmd) {
     case kCmdReflection:
         s.reflection = !s.reflection;
         SaveSettings();
+        if (s.reflection) ReloadIcons(false);
+        else g.reflections.assign(g.items.size(), nullptr);
         UpdateWindowGeometry();
         Render();
         RefreshPopupIfShown();
@@ -4717,7 +5071,11 @@ void HandleCommand(int cmd) {
         if (gGroup.shown) { PositionGroup(); RenderGroup(); }
         RefreshPopupIfShown();
         break;
-    case kCmdRefreshIcons: RefreshAfterItemChange(); break;
+    case kCmdRefreshIcons:
+        ReloadIcons(true);
+        UpdateWindowGeometry();
+        Render();
+        break;
     case kCmdOpenFolder: OpenConfigFolder(); break;
     case kCmdOpenTray: OpenSystemTray(); break;
     case kCmdExit:
@@ -4751,6 +5109,8 @@ void ShowMenu(int itemIndex) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g.taskbarCreatedMsg && msg == g.taskbarCreatedMsg) {
         AddTrayIcon();
+        UpdateWindowGeometry();
+        if (g.winShown && !g.hidden && !g.fsHidden) Render();
         return 0;
     }
 
@@ -5031,6 +5391,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case kDockIconMsg: {
+        // 后台线程回传主栏图标：校验代次与路径，支持加载中途拖拽排序
+        DockIconReply* reply = reinterpret_cast<DockIconReply*>(lp);
+        if (!reply) return 0;
+        if (reply->gen == g.iconGen) {
+            int targetIdx = -1;
+            if (reply->index >= 0 && reply->index < static_cast<int>(g.items.size()) &&
+                _wcsicmp(g.items[static_cast<size_t>(reply->index)].c_str(), reply->path.c_str()) == 0) {
+                targetIdx = reply->index;
+            } else {
+                for (int i = 0; i < static_cast<int>(g.items.size()); ++i) {
+                    if (_wcsicmp(g.items[static_cast<size_t>(i)].c_str(), reply->path.c_str()) == 0) {
+                        targetIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (targetIdx >= 0) {
+                const size_t idx = static_cast<size_t>(targetIdx);
+                if (g.icons.size() < g.items.size()) g.icons.resize(g.items.size());
+                if (g.reflections.size() < g.items.size()) g.reflections.resize(g.items.size());
+                g.icons[idx] = PbgraToD2DBitmap(reply->pbgra.data(), reply->width, reply->height);
+                if (s.reflection && g.icons[idx]) {
+                    const UINT px = static_cast<UINT>(s.iconSize * 2.0f * g.dpiScale);
+                    const UINT rh = std::max<UINT>(4u, static_cast<UINT>(std::lround(px * 0.42f)));
+                    g.reflections[idx] = MakeReflectionD2DFromPbgra(
+                        reply->pbgra.data(), reply->width, reply->height, rh, 0.55f);
+                } else {
+                    g.reflections[idx].Reset();
+                }
+                if (g.winShown && !g.hidden && !g.fsHidden) Render();
+            }
+        }
+        delete reply;
+        return 0;
+    }
+
     case WM_SIZE: {
         const UINT w = LOWORD(lp);
         const UINT h = HIWORD(lp);
@@ -5123,6 +5520,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         LifeLog(L"WM_DESTROY (main window)");
+        ++g.iconGen;
+        gLatestIconGen.store(g.iconGen, std::memory_order_release);
         StopSmartWatch();
         StopFullscreenWatch();
         HidePopup();
@@ -5167,10 +5566,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-    Gdiplus::GdiplusStartupInput gdiplusInput;
-    ULONG_PTR gdiplusToken = 0;
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusInput, nullptr);
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -5237,20 +5632,34 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
 
     LifeLog(L"CreateDeviceResources ok, ReloadIcons begin (%zu items)", g.items.size());
     const DWORD reloadT0 = GetTickCount();
-    ReloadIcons();
-    LifeLog(L"ReloadIcons done in %lu ms", static_cast<unsigned long>(GetTickCount() - reloadT0));
+    const size_t cacheHits = ReloadIcons(false);
+    LifeLog(L"ReloadIcons sync done in %lu ms (cacheHits=%zu/%zu)",
+            static_cast<unsigned long>(GetTickCount() - reloadT0), cacheHits, g.items.size());
     ApplyMaterial();
     AddTrayIcon();
 
-    ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
-    LifeLog(L"dock window shown; hwnd=%p", g.hwnd);
-    g.opacity = 0.0f;
-    StartAnimTimer();
-    Render();
-    if (s.hideFullscreen) StartFullscreenWatch();
-    StartSmartWatch();
-    // 常隐模式：启动即收起，不必等第一个 700ms 轮询
-    if (s.alwaysHide) UpdateSmartHide();
+    if (s.alwaysHide) {
+        // 常隐模式：直接进入隐藏待命状态并立即开启边缘热区监听，
+        // 避免开机首帧 ShowWindow + Render + 收起动画的闪烁与等待。
+        g.autoHidden = true;
+        g.winShown = false;
+        g.slide = 1.0f;
+        g.opacity = 0.0f;
+        g.opacityTarget = 0.0f;
+        PositionDock();
+        if (s.hideFullscreen) StartFullscreenWatch();
+        StartSmartWatch();
+        StartRevealWatch();
+        LifeLog(L"dock started in alwaysHide standby; hwnd=%p", g.hwnd);
+    } else {
+        ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
+        LifeLog(L"dock window shown; hwnd=%p", g.hwnd);
+        g.opacity = 0.0f;
+        StartAnimTimer();
+        Render();
+        if (s.hideFullscreen) StartFullscreenWatch();
+        StartSmartWatch();
+    }
 
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -5281,9 +5690,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     HideGroup();
     if (gGroup.hwnd) DestroyWindow(gGroup.hwnd);
     DestroyIcon(g.trayIcon);
-    LifeLog(L"calling GdiplusShutdown");
-    Gdiplus::GdiplusShutdown(gdiplusToken);
-    LifeLog(L"GdiplusShutdown done; wWinMain about to return %d", static_cast<int>(msg.wParam));
+    if (gGdiplusToken) {
+        LifeLog(L"calling GdiplusShutdown");
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
+        gGdiplusToken = 0;
+        LifeLog(L"GdiplusShutdown done; wWinMain about to return %d", static_cast<int>(msg.wParam));
+    } else {
+        LifeLog(L"Gdiplus not initialized; wWinMain about to return %d", static_cast<int>(msg.wParam));
+    }
     if (mutex) CloseHandle(mutex);
     CoUninitialize();
     return static_cast<int>(msg.wParam);
